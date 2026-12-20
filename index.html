@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#05060a">
+<title>vsbm hell</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#05060a;overflow:hidden}
+  body{-webkit-user-select:none;user-select:none;touch-action:none;cursor:none;overscroll-behavior:none}
+  #cv{display:block;position:fixed;left:0;top:0;width:100%;height:100%}
+  #msg{position:fixed;left:16px;top:16px;right:16px;display:none;z-index:9;
+       color:#fca5a5;font:12px/1.6 ui-monospace,Menlo,monospace;
+       border:1px solid #ef4444;border-radius:6px;padding:10px;background:#0b0d12;
+       white-space:pre-wrap}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="msg"></div>
+<script>
+(function(){
+  'use strict';
+  const qs = new URLSearchParams(location.search);
+  const LITE = qs.has('lite');
+
+  const cv  = document.getElementById('cv');
+  const msg = document.getElementById('msg');
+  const say = t => { msg.style.display = 'block'; msg.textContent = t; };
+
+  const opts = {antialias:false, alpha:false, depth:false, stencil:false,
+                powerPreference:'high-performance', preserveDrawingBuffer:false};
+  let gl = null;
+  try { gl = cv.getContext('webgl2', opts); } catch(_){}
+  const IS2 = !!gl;
+  if(!gl){ try { gl = cv.getContext('webgl', opts); } catch(_){} }
+  if(!gl){ say('WebGL が使えません。'); return; }
+  const GL2 = IS2 && (typeof WebGL2RenderingContext !== 'undefined')
+                  && (gl instanceof WebGL2RenderingContext);
+
+  /* ---- 負荷設定：ドローを細かく大量に ---- */
+  const CFG = LITE
+    ? { res:0.9, ca:0.0,    passes:3,  burn:2000000,  spin:0,   px:9e5 }
+    : { res:1.5, ca:0.0036, passes:24, burn:60000000, spin:620, px:1.6e6 };
+
+  /* 段階的フォールバック（重い→軽い）*/
+  const TIERS = [
+    {steps:420, iters:26},
+    {steps:260, iters:18},
+    {steps:140, iters:12}
+  ];
+  let tier = 0;
+
+  const V_PRE = GL2 ? '#version 300 es\n' : '';
+  const F_PRE = GL2
+    ? '#version 300 es\nprecision highp float;\nout vec4 fragColor;\n'
+    : 'precision highp float;\n#define fragColor gl_FragColor\n#define TEX texture2D\n';
+
+  const VS = V_PRE + (GL2 ? 'in' : 'attribute') + ' vec2 a_pos;\n'
+    + (GL2 ? 'out' : 'varying') + ' vec2 v_uv;\n'
+    + 'void main(){ v_uv = a_pos; gl_Position = vec4(a_pos*2.0-1.0, 0.0, 1.0); }';
+
+  function head(){
+    const t = TIERS[tier];
+    return F_PRE
+      + 'uniform vec2  u_res;\nuniform float u_time;\nuniform int u_steps;\n'
+      + 'uniform int u_iters;\nuniform float u_ca;\n'
+      + 'const int MAX_STEPS = ' + t.steps + ';\n'
+      + 'const int MAX_ITERS = ' + t.iters + ';\n'
+      + (GL2 ? '#define TEX texture\n' : '')
+      + `
+  float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+  float map(vec3 p, out float trap){
+    float s = 1.0; trap = 1e9; vec3 q = p;
+    for(int i=0;i<MAX_ITERS;i++){
+      if(i>=u_iters) break;
+      q = -1.0 + 2.0*fract(0.5*q + 0.5);
+      float r2 = dot(q,q); float k = 1.0/r2;
+      q *= k; s *= k;
+      trap = min(trap, length(q)/s);
+    }
+    return 0.25*abs(q.y)/s;
+  }
+  vec3 normalAt(vec3 p){
+    vec2 e = vec2(0.0008, 0.0); float t0;
+    float a = map(p+e.xyy,t0), b = map(p-e.xyy,t0);
+    float c = map(p+e.yxy,t0), d = map(p-e.yxy,t0);
+    float f = map(p+e.yyx,t0), g = map(p-e.yyx,t0);
+    return normalize(vec3(a-b, c-d, f-g));
+  }
+  float softShadow(vec3 ro, vec3 rd){
+    float res = 1.0; float t = 0.01; float t0;
+    for(int i=0;i<40;i++){
+      float d = map(ro + rd*t, t0);
+      res = min(res, 9.0*d/t);
+      t += clamp(d, 0.003, 0.16);
+      if(res < 0.01 || t > 7.0) break;
+    }
+    return clamp(res, 0.0, 1.0);
+  }
+  float ao(vec3 p, vec3 n){
+    float occ = 0.0, sca = 1.0, t0;
+    for(int i=1;i<=5;i++){
+      float h = 0.012 + 0.07*float(i);
+      float d = map(p + n*h, t0);
+      occ += (h - d)*sca; sca *= 0.72;
+    }
+    return clamp(1.0 - 2.2*occ, 0.0, 1.0);
+  }
+  vec3 palette(float t){
+    t = fract(t);
+    return 0.55 + 0.45*cos(6.28318*(vec3(0.00,0.36,0.72) + t*1.35 + 0.12));
+  }
+  vec3 trace(vec3 ro, vec3 rd){
+    vec3 acc = vec3(0.0);
+    float t = 0.02; float trap = 0.0; bool hit = false;
+    for(int i=0;i<MAX_STEPS;i++){
+      if(i>=u_steps) break;
+      vec3 p = ro + rd*t;
+      float tr; float d = map(p, tr);
+      float fade = exp(-t*0.20);
+      acc += vec3(0.95,0.42,0.62) * (0.0055/(0.10 + tr*tr*5.0)) * fade;
+      acc += vec3(0.25,0.55,0.95) * (0.0022/(0.10 + d*d*4000.0)) * fade;
+      if(d < 0.0008*t){ hit = true; trap = tr; break; }
+      t += max(d*0.76, 0.0016);
+      if(t > 28.0) break;
+    }
+    vec3 col = acc;
+    if(hit){
+      vec3 p = ro + rd*t; vec3 n = normalAt(p);
+      vec3 L = normalize(vec3(0.55, 0.85, 0.35));
+      float dif  = clamp(dot(n, L), 0.0, 1.0);
+      float sh   = softShadow(p + n*0.0025, L);
+      float oc   = ao(p, n);
+      float fres = pow(1.0 - clamp(dot(n, -rd), 0.0, 1.0), 3.0);
+      vec3 base  = palette(log(1.0 + trap*26.0)*0.42 + t*0.02);
+      col = base * (0.22*oc + 1.85*dif*sh) + base*fres*0.55
+          + vec3(0.5,0.75,1.0)*fres*0.22 + acc*0.65;
+    }
+    return col + vec3(0.016,0.020,0.038);
+  }
+  `;
+  }
+
+  const ACC_BODY = `
+  uniform float u_seed;
+  uniform float u_inv;
+  void main(){
+    float a = u_seed*6.2831853;
+    vec2 off = vec2(cos(a), sin(a)) * 0.72;
+    vec2 uv = ((gl_FragCoord.xy + off)/u_res)*2.0 - 1.0;
+    uv.x *= u_res.x/u_res.y;
+    float ang = u_time*0.11;
+    vec3 ro  = vec3(cos(ang)*3.25, 0.72 + 0.42*sin(u_time*0.19), sin(ang)*3.25);
+    vec3 fwd = normalize(-ro);
+    vec3 right = normalize(cross(fwd, vec3(0.0,1.0,0.0)));
+    vec3 up = cross(right, fwd);
+    vec3 dR = normalize(fwd*1.55 + right*uv.x*(1.0+u_ca) + up*uv.y*(1.0+u_ca));
+    vec3 dG = normalize(fwd*1.55 + right*uv.x + up*uv.y);
+    vec3 dB = normalize(fwd*1.55 + right*uv.x*(1.0-u_ca) + up*uv.y*(1.0-u_ca));
+    vec3 col;
+    col.r = trace(ro, dR).r;
+    col.g = trace(ro, dG).g;
+    col.b = trace(ro, dB).b;
+    fragColor = vec4(col * u_inv, 1.0);
+  }`;
+
+  const POST_BODY = F_PRE + `
+  uniform sampler2D u_tex;
+  uniform vec2 u_res;
+  uniform float u_time;
+  float hash2(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+  void main(){
+    vec2 uv = gl_FragCoord.xy/u_res;
+    vec3 c = TEX(u_tex, uv).rgb;
+    c = c/(1.0 + c);
+    c = pow(c, vec3(0.4545));
+    vec2 vc = uv - 0.5;
+    c *= 1.0 - dot(vc,vc)*0.95;
+    c += (hash2(gl_FragCoord.xy + u_time) - 0.5) * 0.038;
+    fragColor = vec4(c, 1.0);
+  }`;
+
+  function compile(type, src){
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : null;
+  }
+  function link(vsSrc, fsSrc){
+    const p = gl.createProgram();
+    const v = compile(gl.VERTEX_SHADER, vsSrc);
+    const f = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if(!v || !f) return null;
+    gl.bindAttribLocation(p, 0, 'a_pos');
+    gl.attachShader(p, v); gl.attachShader(p, f);
+    gl.linkProgram(p);
+    return gl.getProgramParameter(p, gl.LINK_STATUS) ? p : null;
+  }
+
+  let progA = null, progB = null, U = null, U2 = null;
+  let tex = null, fbo = null, halfOK = false;
+  let lost = false, tw = 0, th = 0, frames = 0, qScale = 1.0, avg = 16, lastT = 0;
+  const t0 = performance.now();
+
+  /* 頂点バッファ */
+  const vb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  function build(){
+    while(tier < TIERS.length){
+      progA = link(VS, head() + ACC_BODY);
+      progB = link(VS, POST_BODY);
+      if(progA && progB) break;
+      tier++;
+    }
+    if(tier >= TIERS.length){ say('シェーダを構築できませんでした。\n?lite を付けて開き直してください。'); return false; }
+    U = {
+      res: gl.getUniformLocation(progA,'u_res'), time: gl.getUniformLocation(progA,'u_time'),
+      steps: gl.getUniformLocation(progA,'u_steps'), iters: gl.getUniformLocation(progA,'u_iters'),
+      ca: gl.getUniformLocation(progA,'u_ca'), seed: gl.getUniformLocation(progA,'u_seed'),
+      inv: gl.getUniformLocation(progA,'u_inv')
+    };
+    U2 = {
+      tex: gl.getUniformLocation(progB,'u_tex'), res: gl.getUniformLocation(progB,'u_res'),
+      time: gl.getUniformLocation(progB,'u_time')
+    };
+    return true;
+  }
+
+  function allocTarget(w, h){
+    if(tex) gl.deleteTexture(tex);
+    if(fbo) gl.deleteFramebuffer(fbo);
+    tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if(GL2 && halfOK && gl.texImage2D){
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,w,h,0,gl.RGBA,gl.HALF_FLOAT,null);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+    }
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE && halfOK){
+      halfOK = false;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      allocTarget(w, h);
+      return;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  function vp(){
+    const d = document.documentElement;
+    return [d.clientWidth || window.innerWidth || 360,
+            d.clientHeight || window.innerHeight || 640];
+  }
+
+  function sizeFor(scale){
+    const [vw, vh] = vp();
+    let w = Math.round(vw*scale), h = Math.round(vh*scale);
+    if(w*h > CFG.px){ const k = Math.sqrt(CFG.px/(w*h)); w = Math.round(w*k); h = Math.round(h*k); }
+    const mt = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+    return [Math.max(2, Math.min(w, mt)), Math.max(2, Math.min(h, mt))];
+  }
+
+  function burn(n){ let s = 0.0; for(let i=0;i<n;i++) s += Math.sin(i*0.0011)*Math.cos(i*0.0017); return s; }
+  function spinUntil(ms, t){ const e = t + ms; while(performance.now() < e){} }
+
+  function drawFrame(now, scale, passes){
+    const [w,h] = sizeFor(scale);
+    if(w !== tw || h !== th){ tw = w; th = h; cv.width = w; cv.height = h; allocTarget(w,h); }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0,0,w,h);
+    gl.clearColor(0,0,0,1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(progA);
+    gl.uniform2f(U.res, w, h);
+    gl.uniform1f(U.time, (now - t0)/1000);
+    gl.uniform1i(U.steps, TIERS[tier].steps);
+    gl.uniform1i(U.iters, TIERS[tier].iters);
+    gl.uniform1f(U.ca, CFG.ca);
+    gl.uniform1f(U.inv, 1.0/passes);
+    for(let p=0; p<passes; p++){
+      gl.uniform1f(U.seed, (p*0.6180339887 + frames*0.3819660113) % 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0,0,w,h);
+    gl.useProgram(progB);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(U2.tex, 0);
+    gl.uniform2f(U2.res, w, h);
+    gl.uniform1f(U2.time, (now - t0)/1000);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.finish();
+  }
+
+  function frame(now){
+    if(lost) return;
+    const fs0 = performance.now();
+    avg = avg*0.8 + (fs0 - lastT)*0.2;
+    lastT = fs0;
+
+    const ramp = Math.min(1, frames/12);
+    if(frames > 20 && avg > 4500 && qScale > 0.5) qScale *= 0.85;
+
+    const scale  = CFG.res * (0.3 + 0.7*ramp) * qScale;
+    const passes = Math.max(1, Math.round(CFG.passes * ramp * qScale));
+
+    drawFrame(now, scale, passes);
+    burn(CFG.burn);
+    if(CFG.spin > 0) spinUntil(CFG.spin, fs0);
+
+    frames++;
+    requestAnimationFrame(frame);
+  }
+
+  function boot(){
+    if(!build()) return;
+    halfOK = GL2 && !!gl.getExtension('EXT_color_buffer_float');
+    frames = 0; qScale = 1.0; tw = 0; th = 0; avg = 16; lastT = performance.now();
+
+    /* まず極小で1枚必ず描く（真っ暗対策）*/
+    try { drawFrame(performance.now(), 0.22, 1); } catch(_){}
+
+    requestAnimationFrame(frame);
+
+    /* 描けないままなら自動で軽くする */
+    setTimeout(() => {
+      if(frames < 2 && tier < TIERS.length-1){ tier++; tw = 0; qScale = 0.5; }
+    }, 3000);
+    setTimeout(() => {
+      if(frames < 1) say('描画が始まりません。\n?lite を付けて開き直してください。');
+    }, 9000);
+  }
+
+  cv.addEventListener('webglcontextlost', e => { e.preventDefault(); lost = true; });
+  cv.addEventListener('webglcontextrestored', () => { lost = false; qScale = 0.6; tw = 0; frames = 0; requestAnimationFrame(frame); });
+  addEventListener('resize', () => { tw = 0; });
+  if(window.visualViewport) visualViewport.addEventListener('resize', () => { tw = 0; });
+
+  boot();
+})();
+</script>
+</body>
+</html>
